@@ -4,6 +4,7 @@
 #include <QOpenGLWidget>
 #include <QString>
 #include <QTimer>
+#include <QRegion>
 
 #include <memory>
 
@@ -22,6 +23,12 @@ public:
 
     void setCharacterPixmap(const QPixmap& pixmap);
     void setDragLocked(bool locked);
+    void refreshSilhouette();
+    bool acceptsPointer(const QPoint& local) const;
+    bool pointerHeld() const { return primaryDown_; }
+    QRect visibleBand(int logicalHeight) const;
+    QRegion inputRegion() const { return inputRegion_; }
+    static QRegion insetSilhouette(const QImage& image);
 
 Q_SIGNALS:
     void pointerEntered();
@@ -30,6 +37,7 @@ Q_SIGNALS:
     void primaryPressed(const QPoint& globalPosition);
     void primaryDragged(const QPoint& globalPosition);
     void primaryReleased();
+    void clicked();
     void contextMenuRequested(const QPoint& globalPosition);
 
 protected:
@@ -43,10 +51,19 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
 
 private:
+    void cleanupGL();
     QPixmap pixmap_;
+#if defined(WHALE_HAS_LIVE2D)
     std::unique_ptr<Live2DScene> live2D_;
+#endif
     QTimer animationTimer_;
     QTimer dragReleaseTimer_;
     bool primaryDown_ = false;
     bool dragLocked_ = false;
+    bool dragged_ = false;
+    QPoint pressPosition_;
+    QTimer silhouetteTimer_;
+    QImage silhouette_;
+    QRegion inputRegion_;
+    QRect visibleBounds_;
 };

@@ -9,11 +9,13 @@
 #endif
 
 #include <QCoreApplication>
+#include <QApplication>
 #include <QCursor>
 #include <QEnterEvent>
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QOpenGLContext>
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +41,9 @@ CharacterWidget::CharacterWidget(QWidget* parent)
     animationTimer_.setInterval(16);
     connect(&animationTimer_, &QTimer::timeout, this, [this]() { update(); });
     animationTimer_.start();
+    silhouetteTimer_.setInterval(250);
+    connect(&silhouetteTimer_, &QTimer::timeout, this, &CharacterWidget::refreshSilhouette);
+    silhouetteTimer_.start();
 
     dragReleaseTimer_.setTimerType(Qt::PreciseTimer);
     dragReleaseTimer_.setInterval(16);
@@ -54,6 +59,13 @@ CharacterWidget::CharacterWidget(QWidget* parent)
 }
 
 CharacterWidget::~CharacterWidget()
+{
+    if (context())
+        disconnect(context(), nullptr, this, nullptr);
+    cleanupGL();
+}
+
+void CharacterWidget::cleanupGL()
 {
 #if defined(WHALE_HAS_LIVE2D)
     if (context())
@@ -82,6 +94,10 @@ void CharacterWidget::setDragLocked(const bool locked)
 void CharacterWidget::initializeGL()
 {
 #if defined(WHALE_HAS_LIVE2D)
+    // Release resources while their owning context is still current, then
+    // initializeGL will recreate them when Qt supplies a replacement context.
+    connect(context(), &QOpenGLContext::aboutToBeDestroyed,
+            this, &CharacterWidget::cleanupGL, Qt::DirectConnection);
     glewExperimental = GL_TRUE;
     if (glewInit() == GLEW_OK)
     {
@@ -184,7 +200,18 @@ void CharacterWidget::leaveEvent(QEvent* event)
 void CharacterWidget::mouseMoveEvent(QMouseEvent* event)
 {
     Q_EMIT pointerMoved(event->position());
-    if (primaryDown_)
+    if (primaryDown_ && !dragged_
+        && (event->globalPosition().toPoint() - pressPosition_).manhattanLength()
+            >= QApplication::startDragDistance())
+    {
+        dragged_ = true;
+        if (!dragLocked_)
+        {
+            setCursor(Qt::ClosedHandCursor);
+            Q_EMIT primaryPressed(pressPosition_);
+        }
+    }
+    if (primaryDown_ && dragged_ && !dragLocked_)
     {
         Q_EMIT primaryDragged(event->globalPosition().toPoint());
     }
@@ -193,17 +220,13 @@ void CharacterWidget::mouseMoveEvent(QMouseEvent* event)
 
 void CharacterWidget::mousePressEvent(QMouseEvent* event)
 {
+    if (!acceptsPointer(event->position().toPoint())) { event->ignore(); return; }
     if (event->button() == Qt::LeftButton)
     {
-        if (dragLocked_)
-        {
-            event->accept();
-            return;
-        }
         primaryDown_ = true;
+        dragged_ = false;
+        pressPosition_ = event->globalPosition().toPoint();
         dragReleaseTimer_.start();
-        setCursor(Qt::ClosedHandCursor);
-        Q_EMIT primaryPressed(event->globalPosition().toPoint());
         event->accept();
         return;
     }
@@ -218,6 +241,60 @@ void CharacterWidget::mousePressEvent(QMouseEvent* event)
     QWidget::mousePressEvent(event);
 }
 
+QRegion CharacterWidget::insetSilhouette(const QImage& source)
+{
+    QRegion region;
+    const QImage image = source.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < image.height(); ++y)
+    {
+        const auto* pixels = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+        int start = -1;
+        for (int x = 0; x <= image.width(); ++x)
+        {
+            const bool opaque = x < image.width() && qAlpha(pixels[x]) >= 160;
+            if (opaque && start < 0) start = x;
+            if (!opaque && start >= 0) { region += QRect(start, y, x - start, 1); start = -1; }
+        }
+    }
+    // Erode two logical pixels on every side, without clipping the rendered model.
+    const QRegion original = region;
+    for (int dx : {-2, 0, 2}) for (int dy : {-2, 0, 2})
+        region &= original.translated(dx, dy);
+    return region;
+}
+
+void CharacterWidget::refreshSilhouette()
+{
+    if (!isVisible() || !isValid() || primaryDown_) return;
+    const QImage frame = grabFramebuffer();
+    if (frame.isNull()) return;
+    silhouette_ = frame.scaled(size(), Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                      .convertToFormat(QImage::Format_ARGB32);
+    inputRegion_ = insetSilhouette(silhouette_);
+    visibleBounds_ = inputRegion_.boundingRect();
+}
+
+bool CharacterWidget::acceptsPointer(const QPoint& local) const
+{
+    return silhouette_.isNull() ? rect().contains(local) : inputRegion_.contains(local);
+}
+
+QRect CharacterWidget::visibleBand(int logicalHeight) const
+{
+    if (visibleBounds_.isEmpty()) return rect();
+    // Use the silhouette in the panel's vertical band, not the wide transparent canvas.
+    int left = silhouette_.width(), right = -1;
+    const int top = std::max(0, visibleBounds_.top() - 2);
+    const int bottom = std::min(silhouette_.height() - 1, top + logicalHeight);
+    for (int y = top; y <= bottom; ++y)
+    {
+        const auto* pixels = reinterpret_cast<const QRgb*>(silhouette_.constScanLine(y));
+        for (int x = 0; x < silhouette_.width(); ++x)
+            if (qAlpha(pixels[x]) > 16) { left = std::min(left, x); right = std::max(right, x); }
+    }
+    return right < left ? visibleBounds_ : QRect(left, top, right-left+1, logicalHeight);
+}
+
 void CharacterWidget::mouseReleaseEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton && primaryDown_)
@@ -226,6 +303,9 @@ void CharacterWidget::mouseReleaseEvent(QMouseEvent* event)
         dragReleaseTimer_.stop();
         setCursor(dragLocked_ ? Qt::ArrowCursor : Qt::OpenHandCursor);
         Q_EMIT primaryReleased();
+        if (!dragged_ && (event->globalPosition().toPoint() - pressPosition_).manhattanLength()
+            < QApplication::startDragDistance())
+            Q_EMIT clicked();
         event->accept();
         return;
     }

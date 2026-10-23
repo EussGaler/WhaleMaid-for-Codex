@@ -11,10 +11,13 @@
 #include <QWidget>
 
 class CharacterWidget;
+class UsagePanel;
 class QCloseEvent;
 class QFrame;
 class QLabel;
 class QMoveEvent;
+class QScreen;
+class QTimer;
 class QVBoxLayout;
 
 class PetWindow final : public QWidget
@@ -31,6 +34,8 @@ public:
         const QString& turnId = {});
     void setWindowScale(int percent);
     void showAboutForTesting();
+    void saveMenuForTesting(const QString& path);
+    void saveUiForTesting(const QString& prefix);
     bool saveCompositeForTesting(const QString& path);
 
 protected:
@@ -39,11 +44,16 @@ protected:
     void moveEvent(QMoveEvent* event) override;
 
 private:
+    friend class PetWindowGeometryTests;
     void buildUi();
     void connectInteractions();
     void loadAssets();
     void restorePreferences();
-    void savePreferences() const;
+    void savePreferences();
+    void watchScreen(QScreen* screen);
+    void restoreScreenPosition();
+    QScreen* placementScreen(const QPoint& position) const;
+    void rememberScreenPosition();
     void showContextMenu(const QPoint& globalPosition);
     void applyWindowScale(int percent, bool persist);
     void beginWindowScale();
@@ -73,15 +83,23 @@ private:
     [[nodiscard]] QPoint clampedTopLeft(const QPoint& requested) const;
     PetStateController state_;
     CharacterWidget* character_ = nullptr;
+    UsagePanel* usagePanel_ = nullptr;
+    void positionUsagePanel();
     QWidget* noticeHost_ = nullptr;
     QVBoxLayout* noticeLayout_ = nullptr;
 
     QPoint dragOffset_;
     bool windowDragActive_ = false;
-    bool systemWindowMoveActive_ = false;
-    QPoint windowScaleBottomRightAnchor_;
+    QPoint windowScaleTopLeftAnchor_;
     bool windowScaleActive_ = false;
+    QTimer* screenChangeTimer_ = nullptr;
+    QString positionScreenName_;
+    QPointF relativePosition_;
+    bool restoringScreenPosition_ = false;
     bool petLocked_ = false;
+    bool usageEnabled_ = true;
+    QRect usageAnchor_;
+    QSize usageAnchorSize_;
     QString noticePlacement_ = QStringLiteral("above");
     int windowScalePercent_ = 75;
     QHash<QString, QPixmap> pixmaps_;

@@ -102,6 +102,24 @@ int main(int argc, char* argv[])
     }
     window.show();
 
+    const qsizetype uiSmoke = arguments.indexOf(QStringLiteral("--ui-smoke"));
+    if (live2DOnly && uiSmoke >= 0 && uiSmoke + 1 < arguments.size()) {
+        window.move(600, 300);
+        QTimer::singleShot(1200, &app, [&]() {
+            window.saveUiForTesting(arguments.at(uiSmoke + 1));
+            app.quit();
+        });
+    }
+
+    const qsizetype menuSmoke = arguments.indexOf(QStringLiteral("--menu-smoke"));
+    if (live2DOnly && menuSmoke >= 0 && menuSmoke + 1 < arguments.size())
+    {
+        QTimer::singleShot(300, &app, [&app, &window, arguments, menuSmoke]() {
+            window.saveMenuForTesting(arguments.at(menuSmoke + 1));
+            app.quit();
+        });
+    }
+
     // Deterministic packaging check for the same close path used by the
     // title-bar/Alt+F4/context-menu exit actions.
     if (arguments.contains(QStringLiteral("--manual-close-test")))

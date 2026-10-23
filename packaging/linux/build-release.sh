@@ -6,15 +6,18 @@ repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 qt_root=${1:-$HOME/Qt/6.11.2/gcc_64}
 qt_install_root=$(cd -- "$qt_root/../.." && pwd)
 build_dir=${2:-$repo_root/src/desktop-app/build}
-output_root=${3:-$repo_root/dist/WhaleMaid-for-Codex-Ubuntu-x64-v1.3.3}
+output_root=${3:-$repo_root/dist/WhaleMaid-for-Codex-Ubuntu-x64-v1.4.0}
 sdk_root=${WHALE_LIVE2D_SDK_ROOT:-$repo_root/../SDK/CubismSdkForNative-5-r.5}
+runtime_app=${WHALE_RUNTIME_APP:-$build_dir}
 
-if [[ $(basename "$output_root") != WhaleMaid-for-Codex-Ubuntu-x64-v1.3.3 ]]; then
+if [[ $(basename "$output_root") != WhaleMaid-for-Codex-Ubuntu-x64-v1.4.0 ]]; then
     printf '拒绝清理异常输出目录：%s\n' "$output_root" >&2
     exit 2
 fi
 for required in \
     "$build_dir/WhaleMaidPet" \
+    "$runtime_app/Resources/WhaleMaid/WhaleMaid-runtime-v1.model3.json" \
+    "$runtime_app/assets/fonts/站酷快乐体2016修订版.ttf" \
     "$qt_root/plugins/platforms/libqxcb.so" \
     "$qt_root/plugins/xcbglintegrations/libqxcb-glx-integration.so"; do
     [[ -e "$required" ]] || { printf '缺少发布输入：%s\n' "$required" >&2; exit 3; }
@@ -28,6 +31,9 @@ mkdir -p "$output_root/app/lib" \
     "$output_root/licenses/Live2D"
 
 cmake --install "$build_dir" --prefix "$output_root/app"
+cp -a "$runtime_app/Resources" "$runtime_app/assets" "$output_root/app/"
+mkdir -p "$output_root/app/FrameworkShaders"
+cp -a "$sdk_root/Framework/src/Rendering/OpenGL/Shaders/Standard/." "$output_root/app/FrameworkShaders/"
 cp -L "$qt_root/plugins/platforms/libqxcb.so" \
     "$output_root/app/plugins/platforms/"
 cp -L "$qt_root/plugins/xcbglintegrations/libqxcb-glx-integration.so" \

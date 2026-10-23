@@ -1,14 +1,21 @@
 #include "PetWindow.hpp"
 
 #include "CharacterWidget.hpp"
+#include "UsagePanel.hpp"
 #include "CodexActivityWatcher.hpp"
 #include "CodexStatusBridge.hpp"
 #include "PetPreferences.hpp"
 #include "PlatformPaths.hpp"
 #include "StartupSettings.hpp"
 #include "WindowPlacement.hpp"
+#ifdef Q_OS_LINUX
+#include "X11InputRegion.hpp"
+#endif
 
 #include <QApplication>
+#include <QCursor>
+#include <QEventLoop>
+#include <QResizeEvent>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QDialog>
@@ -22,6 +29,9 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLibrary>
+#include <QShowEvent>
+#include <QProxyStyle>
 #include <QImage>
 #include <QMenu>
 #include <QMessageBox>
@@ -41,13 +51,84 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
+class MenuSurfaceStyle final : public QProxyStyle
+{
+public:
+    MenuSurfaceStyle() : QProxyStyle(QStringLiteral("Fusion")) {}
+    void drawPrimitive(PrimitiveElement element, const QStyleOption* option,
+                       QPainter* painter, const QWidget* widget = nullptr) const override
+    {
+        if (element == PE_PanelMenu || element == PE_FrameMenu) return;
+        QProxyStyle::drawPrimitive(element,option,painter,widget);
+    }
+};
+class RoundedMenu final : public QMenu
+{
+public:
+    explicit RoundedMenu(QWidget* parent = nullptr) : QMenu(parent)
+    {
+        setWindowFlag(Qt::NoDropShadowWindowHint);
+        setWindowFlag(Qt::FramelessWindowHint);
+        setAttribute(Qt::WA_TranslucentBackground);
+        auto* surfaceStyle = new MenuSurfaceStyle();
+        surfaceStyle->setParent(this);
+        setStyle(surfaceStyle);
+    }
+protected:
+    void updateNativeShape()
+    {
+#ifdef Q_OS_WIN
+        const HWND handle = reinterpret_cast<HWND>(winId());
+        // Qt's Popup window can retain a native drop-shadow outside the
+        // translucent painter surface. Neither QSS nor QWidget::grab sees it.
+        const LONG_PTR classStyle = GetClassLongPtr(handle,GCL_STYLE);
+        if (classStyle & CS_DROPSHADOW)
+            SetClassLongPtr(handle,GCL_STYLE,classStyle & ~CS_DROPSHADOW);
+        using SetAttribute = HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);
+        static QLibrary dwm(QStringLiteral("dwmapi"));
+        static const auto setAttribute = reinterpret_cast<SetAttribute>(dwm.resolve("DwmSetWindowAttribute"));
+        if (setAttribute) {
+            const int disabled = 1; // DWMNCRP_DISABLED
+            setAttribute(handle,2,&disabled,sizeof(disabled)); // DWMWA_NCRENDERING_POLICY
+        }
+#endif
+    }
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QMenu::resizeEvent(event);
+        updateNativeShape();
+    }
+    void showEvent(QShowEvent* event) override
+    {
+        QMenu::showEvent(event);
+        updateNativeShape();
+    }
+    void paintEvent(QPaintEvent* event) override
+    {
+        {
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(QColor("#C7D6FA"), 1));
+            painter.setBrush(QColor("#F7F9FF"));
+            painter.drawRoundedRect(QRectF(rect()).adjusted(0.5,0.5,-0.5,-0.5),14,14);
+        }
+        QMenu::paintEvent(event);
+    }
+};
 constexpr int BaseWindowWidth = 520;
 constexpr int BaseWindowHeight = 720;
 constexpr int DefaultWindowScalePercent = 75;
-constexpr int MinimumVisiblePixels = 96;
 constexpr int BaseNoticeBubbleWidth = 200;
 constexpr int BaseNoticeCloseGutter = 24;
 constexpr int BaseNoticeWidth = BaseNoticeBubbleWidth + BaseNoticeCloseGutter;
@@ -256,6 +337,9 @@ PetWindow::PetWindow(QWidget* parent)
 {
     setWindowTitle(QStringLiteral("鲸鱼娘桌宠 v3"));
     setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool);
+#ifdef Q_OS_LINUX
+    setWindowFlag(Qt::X11BypassWindowManagerHint);
+#endif
     setAttribute(Qt::WA_TranslucentBackground);
     windowScalePercent_ = DefaultWindowScalePercent;
     setFixedSize(scaledWindowSize(windowScalePercent_));
@@ -267,16 +351,104 @@ PetWindow::PetWindow(QWidget* parent)
     connectInteractions();
     character_->setCharacterPixmap(pixmaps_.value(QStringLiteral("idle")));
     restorePreferences();
+#ifdef Q_OS_LINUX
+    installX11InputRegion(this, character_);
+#endif
+#ifdef Q_OS_WIN
+    auto* inputTimer = new QTimer(this);
+    inputTimer->setInterval(16);
+    connect(inputTimer, &QTimer::timeout, this, [this]() {
+        if (!isVisible()) return;
+        const bool passThrough = !character_->pointerHeld()
+            && !character_->acceptsPointer(character_->mapFromGlobal(QCursor::pos()));
+        const HWND handle = reinterpret_cast<HWND>(winId());
+        const LONG_PTR style = GetWindowLongPtr(handle, GWL_EXSTYLE);
+        const LONG_PTR desired = passThrough ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT;
+        if (style != desired) SetWindowLongPtr(handle, GWL_EXSTYLE, desired);
+    });
+    inputTimer->start();
+#endif
+    rememberScreenPosition();
+    screenChangeTimer_ = new QTimer(this);
+    screenChangeTimer_->setSingleShot(true);
+    screenChangeTimer_->setInterval(150);
+    connect(screenChangeTimer_, &QTimer::timeout, this, &PetWindow::restoreScreenPosition);
+    for (QScreen* screen : QGuiApplication::screens())
+        watchScreen(screen);
+    connect(qApp, &QGuiApplication::screenAdded, this, [this](QScreen* screen) {
+        watchScreen(screen);
+        screenChangeTimer_->start();
+    });
+    connect(qApp, &QGuiApplication::screenRemoved, this, [this]() {
+        screenChangeTimer_->start();
+    });
+    QTimer::singleShot(0, this, [this]() {
+        if (windowHandle())
+            connect(windowHandle(), &QWindow::screenChanged, this, [this](QScreen* screen) {
+                if (!windowDragActive_ && !windowScaleActive_ && !restoringScreenPosition_)
+                {
+                    if (screen && !screenChangeTimer_->isActive())
+                        positionScreenName_ = screen->name();
+                    screenChangeTimer_->start();
+                }
+            });
+    });
+#ifdef Q_OS_WIN
+    // Explorer and fullscreen applications can reorder the topmost band.
+    // Reassert stacking without activating the pet or changing its position.
+    auto* recoveryTimer = new QTimer(this);
+    recoveryTimer->setInterval(750);
+    connect(recoveryTimer, &QTimer::timeout, this, [this]() {
+        if (!isVisible() || isMinimized() || QApplication::activeModalWidget()
+            || QApplication::activePopupWidget())
+            return;
+        const HWND pet = reinterpret_cast<HWND>(winId());
+        const HWND foreground = GetForegroundWindow();
+        DWORD foregroundProcess = 0;
+        GetWindowThreadProcessId(foreground, &foregroundProcess);
+        RECT bounds{};
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        wchar_t className[128]{};
+        GetClassNameW(foreground, className, 128);
+        const bool shell = wcscmp(className, L"Shell_TrayWnd") == 0
+            || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0
+            || wcscmp(className, L"Progman") == 0
+            || wcscmp(className, L"WorkerW") == 0;
+        if (!shell && foregroundProcess != GetCurrentProcessId()
+            && GetWindowRect(foreground, &bounds)
+            && GetMonitorInfoW(MonitorFromWindow(pet, MONITOR_DEFAULTTONEAREST), &monitor)
+            && bounds.left <= monitor.rcMonitor.left
+            && bounds.top <= monitor.rcMonitor.top
+            && bounds.right >= monitor.rcMonitor.right
+            && bounds.bottom >= monitor.rcMonitor.bottom)
+            return;
+        SetWindowPos(pet, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (noticeHost_->isVisible())
+            SetWindowPos(reinterpret_cast<HWND>(noticeHost_->winId()), HWND_TOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Refresh both the GL child and the transparent top-level compositor.
+        character_->update();
+        update();
+    });
+    recoveryTimer->start();
+#endif
 }
 
 PetWindow::~PetWindow()
 {
+    delete usagePanel_;
     delete noticeHost_;
     noticeHost_ = nullptr;
 }
 
 void PetWindow::buildUi()
 {
+    usagePanel_ = new UsagePanel();
+    auto* quotaPositionTimer = new QTimer(this);
+    quotaPositionTimer->setInterval(100);
+    connect(quotaPositionTimer, &QTimer::timeout, this, &PetWindow::positionUsagePanel);
+    quotaPositionTimer->start();
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 12, 12, 8);
     layout->setSpacing(0);
@@ -288,6 +460,9 @@ void PetWindow::buildUi()
         Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint;
 #ifndef Q_OS_WIN
     noticeWindowFlags |= Qt::WindowDoesNotAcceptFocus;
+#endif
+#ifdef Q_OS_LINUX
+    noticeWindowFlags |= Qt::X11BypassWindowManagerHint;
 #endif
     noticeHost_ = new QWidget(nullptr, noticeWindowFlags);
     noticeHost_->setObjectName(QStringLiteral("noticeHost"));
@@ -343,6 +518,22 @@ void PetWindow::updateScaledUiMetrics()
     }
 
     positionNoticeHost();
+}
+
+void PetWindow::positionUsagePanel()
+{
+    if (!usagePanel_ || !usagePanel_->isVisible()) { usageAnchor_ = QRect(); return; }
+    const QScreen* screen = placementScreen(frameGeometry().center());
+    // Freeze the local silhouette anchor during each display; breathing must
+    // not move the panel. Window moves still translate the fixed local anchor.
+    if (usageAnchor_.isEmpty() || usageAnchorSize_ != usagePanel_->size()) {
+        usageAnchor_ = character_->visibleBand(usagePanel_->height());
+        usageAnchorSize_ = usagePanel_->size();
+    }
+    const QRect band = usageAnchor_;
+    const QRect anchor(character_->mapToGlobal(band.topLeft()), band.size());
+    if (screen) usagePanel_->place(anchor,
+        noticeHost_->isVisible() ? noticeHost_->frameGeometry() : QRect(), screen->availableGeometry());
 }
 
 void PetWindow::positionNoticeHost()
@@ -411,6 +602,12 @@ void PetWindow::positionNoticeHost()
 
 void PetWindow::connectInteractions()
 {
+    connect(character_, &CharacterWidget::clicked, this, [this]() {
+        if (!usageEnabled_) return;
+        character_->refreshSilhouette();
+        usagePanel_->toggle();
+        positionUsagePanel();
+    });
     connect(&state_, &PetStateController::primaryStateChanged,
             this, [this](const PetStateController::PrimaryState state) {
                 switch (state)
@@ -502,28 +699,55 @@ void PetWindow::loadAssets()
     if (!families.isEmpty())
     {
         noticeFontFamily_ = families.constFirst();
+        usagePanel_->setCuteFont(noticeFontFamily_);
     }
 }
 
 void PetWindow::showContextMenu(const QPoint& globalPosition)
 {
-    QMenu menu;
+    RoundedMenu menu;
+    QFont menuFont(noticeFontFamily_.isEmpty() ? QStringLiteral("Microsoft YaHei UI") : noticeFontFamily_);
+    menuFont.setPixelSize(15);
+    menu.setFont(menuFont);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background:transparent; color:#24345A; border:0; padding:5px; }"
+        "QMenu::item { padding:3px 14px 3px 8px; border-radius:5px; margin:1px; }"
+        "QMenu::item:selected { background:#E8EEFF; color:#304EDB; }"
+        "QMenu::item:disabled { color:#9BA8C2; }"
+        "QMenu::separator { height:1px; background:#D8E2F5; margin:4px 8px; }"
+        "QLabel { color:#24345A; background:transparent; }"
+        "QSlider::groove:horizontal { height:6px; background:#D8E2F5; border-radius:3px; }"
+        "QSlider::sub-page:horizontal { background:#4D6BFE; border-radius:3px; }"
+        "QSlider::handle:horizontal { width:16px; margin:-5px 0; background:#4D6BFE; border:2px solid white; border-radius:8px; }"));
 
-    QMenu* scaleMenu = menu.addMenu(QStringLiteral("调整窗口大小"));
+    auto* scaleMenu = new RoundedMenu(&menu);
+    scaleMenu->setTitle(QStringLiteral("调整窗口大小"));
+    scaleMenu->setFont(menuFont);
+    menu.addMenu(scaleMenu);
     auto* scaleWidget = new QWidget(scaleMenu);
     auto* scaleLayout = new QVBoxLayout(scaleWidget);
-    scaleLayout->setContentsMargins(12, 8, 12, 8);
-    scaleLayout->setSpacing(5);
+    scaleLayout->setContentsMargins(10, 2, 10, 3);
+    scaleLayout->setSpacing(0);
     auto* scaleValue = new QLabel(
         QStringLiteral("%1%").arg(windowScalePercent_), scaleWidget);
     scaleValue->setAlignment(Qt::AlignCenter);
+    QFont percentFont(QStringLiteral("Segoe UI"));
+    percentFont.setPixelSize(17);
+    percentFont.setWeight(QFont::DemiBold);
+    scaleValue->setFont(percentFont);
+    scaleValue->setFixedHeight(22);
     auto* scaleSlider = new QSlider(Qt::Horizontal, scaleWidget);
-    scaleSlider->setRange(15, 200);
+    const QScreen* scaleScreen = placementScreen(pos());
+    const int scaleMaximum = scaleScreen
+        ? std::clamp(scaleScreen->availableGeometry().width() * 100 / BaseWindowWidth, 15, 200)
+        : 200;
+    scaleSlider->setRange(15, scaleMaximum);
     scaleSlider->setSingleStep(1);
     scaleSlider->setPageStep(5);
     scaleSlider->setValue(windowScalePercent_);
-    scaleSlider->setMinimumWidth(230);
-    scaleSlider->setToolTip(QStringLiteral("15%–200%"));
+    scaleSlider->setMinimumWidth(160);
+    scaleSlider->setFixedHeight(20);
+    scaleSlider->setToolTip(QStringLiteral("15%–%1%").arg(scaleMaximum));
     scaleLayout->addWidget(scaleValue);
     scaleLayout->addWidget(scaleSlider);
     auto* scaleAction = new QWidgetAction(scaleMenu);
@@ -562,7 +786,10 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
         savePreferences();
     });
 
-    QMenu* placementMenu = menu.addMenu(QStringLiteral("显示位置"));
+    auto* placementMenu = new RoundedMenu(&menu);
+    placementMenu->setTitle(QStringLiteral("显示位置"));
+    placementMenu->setFont(menuFont);
+    menu.addMenu(placementMenu);
     QAction* abovePlacement = placementMenu->addAction(QStringLiteral("上方"));
     QAction* leftPlacement = placementMenu->addAction(QStringLiteral("左侧"));
     abovePlacement->setCheckable(true);
@@ -615,6 +842,111 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
     }
 }
 
+void PetWindow::saveMenuForTesting(const QString& path)
+{
+    QWidget backdrop(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    backdrop.setStyleSheet(QStringLiteral("background: white;"));
+    backdrop.setGeometry(320,170,850,600);
+    backdrop.show();
+    QTimer::singleShot(350, this, [path]() {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu) return;
+        auto capture = [path,menu](QString suffix, QMenu* sub = nullptr) {
+            QRect bounds = menu->frameGeometry();
+            if (sub) bounds = bounds.united(sub->frameGeometry());
+            bounds.adjust(-20,-20,20,20);
+            menu->screen()->grabWindow(0,bounds.x(),bounds.y(),bounds.width(),bounds.height()).save(path+suffix+".png");
+        };
+        capture("-main");
+        QList<QMenu*> children;
+        for (auto* action : menu->actions()) if (action->menu()) children << action->menu();
+        if (children.size()<2) { menu->close(); return; }
+        children[0]->popup(menu->pos()+QPoint(menu->width(),0));
+        QTimer::singleShot(350,menu,[menu,children,capture]() {
+            capture("-size",children[0]);
+            children[0]->close();
+            children[1]->popup(menu->pos()+QPoint(menu->width(),45));
+            QTimer::singleShot(350,menu,[menu,children,capture]() {
+                capture("-position",children[1]);
+                children[1]->close(); menu->close();
+            });
+        });
+    });
+    showContextMenu(QPoint(400, 250));
+}
+
+void PetWindow::saveUiForTesting(const QString& prefix)
+{
+    character_->refreshSilhouette();
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariableIsSet("WHALEMAID_TEST_SETTINGS_REGISTRY")) {
+        const QPoint original = QCursor::pos();
+        auto transparentAt = [this](QPoint local) {
+            QCursor::setPos(character_->mapToGlobal(local));
+            QEventLoop loop;
+            QTimer::singleShot(80, &loop, &QEventLoop::quit);
+            loop.exec();
+            return (GetWindowLongPtr(reinterpret_cast<HWND>(winId()), GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0;
+        };
+        const bool outside = transparentAt(QPoint(0,0));
+        QPoint inside = character_->rect().center();
+        const QRegion region = character_->inputRegion();
+        for (int y = character_->height()/4; y < character_->height()/2; ++y) {
+            const QPoint candidate(character_->width()/2,y);
+            if (region.contains(QRect(candidate-QPoint(8,8),QSize(17,17)))) { inside = candidate; break; }
+        }
+        const bool insideTransparent = transparentAt(inside);
+        QCursor::setPos(original);
+        QFile report(prefix + QStringLiteral("-input-check.txt"));
+        if (report.open(QIODevice::WriteOnly))
+            report.write(QStringLiteral("%1: outside transparent=%2; inside transparent=%3; inside point=%4,%5; accepted=%6\n")
+                .arg(outside && !insideTransparent ? "PASS" : "FAIL").arg(outside).arg(insideTransparent).arg(inside.x()).arg(inside.y()).arg(character_->acceptsPointer(inside)).toUtf8());
+    }
+#endif
+    usagePanel_->showPreviewForTesting();
+    positionUsagePanel();
+    const QPoint quotaPosition = usagePanel_->pos();
+    QEventLoop breathingCheck;
+    QTimer::singleShot(900, &breathingCheck, &QEventLoop::quit);
+    breathingCheck.exec();
+    QFile positionReport(prefix + QStringLiteral("-quota-position.txt"));
+    if (positionReport.open(QIODevice::WriteOnly))
+        positionReport.write(usagePanel_->pos() == quotaPosition ? "PASS: quota position stable during animation\n" : "FAIL: quota position moved\n");
+    saveCompositeForTesting(prefix + QStringLiteral("-quota.png"));
+    QImage mask(character_->size(), QImage::Format_ARGB32_Premultiplied);
+    mask.fill(Qt::transparent);
+    QPainter maskPainter(&mask);
+    maskPainter.drawPixmap(0, 0, character_->grab());
+    maskPainter.setClipRegion(character_->inputRegion());
+    maskPainter.fillRect(mask.rect(), QColor(0, 160, 255, 95));
+    maskPainter.end();
+    mask.save(prefix + QStringLiteral("-hit-area.png"));
+    usagePanel_->dismiss(true);
+    QTimer::singleShot(250, this, [prefix]() {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu) return;
+        menu->grab().save(prefix + QStringLiteral("-menu.png"));
+        int index = 0;
+        for (auto* action : menu->actions()) {
+            if (auto* sub = action->menu()) {
+                sub->popup(menu->pos() + QPoint(menu->width(), 0));
+                QApplication::processEvents();
+                sub->grab().save(prefix + QStringLiteral("-submenu-%1.png").arg(++index));
+                sub->close();
+            }
+        }
+        menu->close();
+    });
+    showContextMenu(QPoint(400, 250));
+    QTimer::singleShot(250, this, [prefix]() {
+        if (auto* dialog = QApplication::activeModalWidget()) {
+            dialog->grab().save(prefix + QStringLiteral("-about.png"));
+            dialog->close();
+        }
+    });
+    showAboutDialog();
+}
+
 // Shared by the context menu and the visual packaging checks.
 void PetWindow::setWindowScale(const int percent)
 {
@@ -623,23 +955,26 @@ void PetWindow::setWindowScale(const int percent)
 
 void PetWindow::applyWindowScale(const int percent, const bool persist)
 {
-    const int boundedPercent = std::clamp(percent, 15, 200);
+    const QPoint anchor = windowScaleActive_ ? windowScaleTopLeftAnchor_ : pos();
+    const QScreen* screen = placementScreen(anchor);
+    const int maximumPercent = screen
+        ? std::clamp(screen->availableGeometry().width() * 100 / BaseWindowWidth, 1, 200)
+        : 200;
+    const int boundedPercent = std::min(std::clamp(percent, 15, 200), maximumPercent);
     if (boundedPercent == windowScalePercent_)
     {
         return;
     }
 
-    const QPoint bottomRightAnchor = windowScaleActive_
-        ? windowScaleBottomRightAnchor_
-        : frameGeometry().bottomRight();
     windowScalePercent_ = boundedPercent;
     setFixedSize(scaledWindowSize(windowScalePercent_));
     updateScaledUiMetrics();
 
-    const QPoint requested(
-        bottomRightAnchor.x() - width() + 1,
-        bottomRightAnchor.y() - height() + 1);
-    move(clampedTopLeft(requested));
+    const QPoint requested = clampedTopLeft(anchor);
+    if (pos() != requested)
+        move(requested);
+    if (windowScaleActive_)
+        windowScaleTopLeftAnchor_ = requested;
     if (persist)
     {
         savePreferences();
@@ -652,13 +987,15 @@ void PetWindow::beginWindowScale()
     {
         return;
     }
-    windowScaleBottomRightAnchor_ = frameGeometry().bottomRight();
+    windowScaleTopLeftAnchor_ = pos();
     windowScaleActive_ = true;
 }
 
 void PetWindow::endWindowScale()
 {
     windowScaleActive_ = false;
+    if (!screenChangeTimer_ || !screenChangeTimer_->isActive())
+        rememberScreenPosition();
 }
 
 void PetWindow::showAboutDialog()
@@ -667,6 +1004,10 @@ void PetWindow::showAboutDialog()
     about.setWindowTitle(QStringLiteral("关于 WhaleMaid-for-Codex"));
     about.setModal(true);
     about.setMinimumWidth(380);
+    QFont aboutFont(noticeFontFamily_.isEmpty() ? QStringLiteral("Microsoft YaHei UI") : noticeFontFamily_);
+    aboutFont.setPixelSize(17);
+    about.setFont(aboutFont);
+    about.setStyleSheet(QStringLiteral("QDialog { background:#F7F9FF; color:#24345A; } QLabel,QCheckBox { color:#24345A; } QPushButton { background:#E8EEFF; color:#304EDB; padding:5px 18px; border:1px solid #C7D6FA; border-radius:6px; }"));
 
     auto* layout = new QVBoxLayout(&about);
     auto* information = new QLabel(&about);
@@ -674,12 +1015,12 @@ void PetWindow::showAboutDialog()
     information->setTextInteractionFlags(Qt::TextBrowserInteraction);
     information->setOpenExternalLinks(true);
     information->setText(QStringLiteral(
-        "<p><b>WhaleMaid-for-Codex v1.3.3</b></p>"
+        "<p><b>WhaleMaid-for-Codex v1.4.0</b></p>"
         "<p>作者：EussGaler</p>"
-        "<p>bilibili：<a href=\"https://space.bilibili.com/222999797\">"
-        "space.bilibili.com/222999797</a></p>"
-        "<p>GitHub：<a href=\"https://github.com/EussGaler\">"
-        "github.com/EussGaler</a></p>"));
+        "<p>个人主页：<a href=\"https://eussgaler.github.io/eussgaler-notes/\">"
+        "eussgaler.github.io/eussgaler-notes/</a></p>"
+        "<p>项目地址：<a href=\"https://github.com/EussGaler/WhaleMaid-for-Codex\">"
+        "github.com/EussGaler/WhaleMaid-for-Codex</a></p>"));
     layout->addWidget(information);
 
     auto* separator = new QFrame(&about);
@@ -692,6 +1033,15 @@ void PetWindow::showAboutDialog()
     startWithWindows->setChecked(StartupSettings::isEnabled());
     startWithWindows->setToolTip(QStringLiteral("更改会立即生效，手动启动不会修改此选择"));
     layout->addWidget(startWithWindows);
+    auto* enableUsage = new QCheckBox(QStringLiteral("启用额度查询"), &about);
+    enableUsage->setChecked(usageEnabled_);
+    enableUsage->setObjectName(QStringLiteral("enableUsage"));
+    layout->addWidget(enableUsage);
+    connect(enableUsage, &QCheckBox::toggled, this, [this](bool enabled) {
+        usageEnabled_ = enabled;
+        if (!enabled) usagePanel_->dismiss(true);
+        savePreferences();
+    });
 
     connect(startWithWindows, &QCheckBox::clicked, &about,
             [&about, startWithWindows](const bool enabled) {
@@ -723,6 +1073,7 @@ void PetWindow::showAboutForTesting()
 bool PetWindow::saveCompositeForTesting(const QString& path)
 {
     QRect bounds = frameGeometry();
+    if (usagePanel_->isVisible()) bounds = bounds.united(usagePanel_->frameGeometry());
     if (noticeHost_->isVisible())
     {
         bounds = bounds.united(noticeHost_->frameGeometry());
@@ -738,11 +1089,15 @@ bool PetWindow::saveCompositeForTesting(const QString& path)
             noticeHost_->frameGeometry().topLeft() - bounds.topLeft(),
             noticeHost_->grab());
     }
+    if (usagePanel_->isVisible())
+        painter.drawPixmap(usagePanel_->frameGeometry().topLeft() - bounds.topLeft(), usagePanel_->grab());
+    painter.end();
     return image.save(path, "PNG");
 }
 
 void PetWindow::beginWindowDrag(const QPoint& globalPosition)
 {
+    usagePanel_->dismiss(true);
     if (petLocked_)
     {
         return;
@@ -751,27 +1106,28 @@ void PetWindow::beginWindowDrag(const QPoint& globalPosition)
     // a guessed anchor when the dragged pose becomes active.
     dragOffset_ = globalPosition - frameGeometry().topLeft();
     windowDragActive_ = true;
-    systemWindowMoveActive_ = false;
-#ifdef Q_OS_LINUX
-    if (QWindow* nativeWindow = windowHandle())
-    {
-        systemWindowMoveActive_ = nativeWindow->startSystemMove();
-    }
-    if (qEnvironmentVariableIsSet("WHALEMAID_TRACE_INTERACTIONS"))
-    {
-        qInfo() << "X11 system window move accepted:" << systemWindowMoveActive_;
-    }
-#endif
 }
 
 void PetWindow::continueWindowDrag(const QPoint& globalPosition)
 {
-    if (!windowDragActive_ || systemWindowMoveActive_)
+    if (!windowDragActive_)
     {
         return;
     }
 
-    move(clampedTopLeft(WindowPlacement::requestedTopLeft(globalPosition, dragOffset_)));
+    const QScreen* screen = placementScreen(globalPosition);
+    if (!screen)
+        return;
+    const QRect area = screen->availableGeometry();
+    const int maximumPercent = std::max(1, area.width() * 100 / BaseWindowWidth);
+    if (windowScalePercent_ > maximumPercent)
+    {
+        windowScalePercent_ = maximumPercent;
+        setFixedSize(scaledWindowSize(windowScalePercent_));
+        updateScaledUiMetrics();
+    }
+    move(WindowPlacement::clampToVisibleArea(
+        WindowPlacement::requestedTopLeft(globalPosition, dragOffset_), size(), area));
 }
 
 void PetWindow::endWindowDrag()
@@ -782,7 +1138,6 @@ void PetWindow::endWindowDrag()
     }
 
     windowDragActive_ = false;
-    systemWindowMoveActive_ = false;
     savePreferences();
 }
 
@@ -913,6 +1268,7 @@ void PetWindow::applyLatestSessionState()
 
 void PetWindow::closeEvent(QCloseEvent* event)
 {
+    usagePanel_->hide();
     savePreferences();
     noticeHost_->hide();
     const QString flagPath = PlatformPaths::manualExitFlagPath();
@@ -938,6 +1294,7 @@ void PetWindow::restorePreferences()
     updateScaledUiMetrics();
 
     petLocked_ = preferences.locked;
+    usageEnabled_ = preferences.usageEnabled;
     noticePlacement_ = preferences.noticePlacement;
     windowDragActive_ = false;
     character_->setDragLocked(petLocked_);
@@ -947,7 +1304,17 @@ void PetWindow::restorePreferences()
     if (preferences.hasPosition)
     {
         const auto screens = QGuiApplication::screens();
-        if (!preferences.screenName.isEmpty() && preferences.hasScreenOffset)
+        QScreen* targetScreen = QGuiApplication::primaryScreen();
+        for (QScreen* screen : screens)
+            if (screen->name() == preferences.screenName)
+                targetScreen = screen;
+        if (preferences.hasRelativePosition && targetScreen)
+        {
+            requested = WindowPlacement::positionFromRelative(
+                preferences.relativePosition, targetScreen->availableGeometry());
+            restoredPosition = true;
+        }
+        if (!restoredPosition && !preferences.screenName.isEmpty() && preferences.hasScreenOffset)
         {
             for (const QScreen* screen : screens)
             {
@@ -987,27 +1354,108 @@ void PetWindow::restorePreferences()
         }
     }
 
+    if (const QScreen* screen = placementScreen(requested))
+    {
+        const int maximumPercent = std::max(1, screen->availableGeometry().width() * 100 / BaseWindowWidth);
+        windowScalePercent_ = std::min(windowScalePercent_, maximumPercent);
+        setFixedSize(scaledWindowSize(windowScalePercent_));
+        updateScaledUiMetrics();
+    }
     move(clampedTopLeft(requested));
 }
 
-void PetWindow::savePreferences() const
+void PetWindow::savePreferences()
 {
+    if (!screenChangeTimer_ || !screenChangeTimer_->isActive())
+        rememberScreenPosition();
     PetPreferencesData preferences;
     preferences.scalePercent = windowScalePercent_;
     preferences.locked = petLocked_;
+    preferences.usageEnabled = usageEnabled_;
     preferences.noticePlacement = noticePlacement_;
     preferences.hasPosition = true;
     preferences.topLeft = frameGeometry().topLeft();
 
-    if (const QScreen* screen = QGuiApplication::screenAt(frameGeometry().center()))
+    if (const QScreen* screen = placementScreen(pos()))
     {
         preferences.screenName = screen->name();
         preferences.hasScreenOffset = true;
         preferences.screenOffset = preferences.topLeft
             - screen->availableGeometry().topLeft();
     }
+    preferences.screenName = positionScreenName_;
+    preferences.hasRelativePosition = !positionScreenName_.isEmpty();
+    preferences.relativePosition = relativePosition_;
 
     PetPreferences::save(preferences);
+}
+
+void PetWindow::rememberScreenPosition()
+{
+    if (const QScreen* screen = placementScreen(pos()))
+    {
+        positionScreenName_ = screen->name();
+        relativePosition_ = WindowPlacement::relativePosition(pos(), screen->availableGeometry());
+    }
+}
+
+void PetWindow::watchScreen(QScreen* screen)
+{
+    connect(screen, &QScreen::availableGeometryChanged, this, [this]() {
+        screenChangeTimer_->start();
+    });
+    connect(screen, &QScreen::geometryChanged, this, [this]() {
+        screenChangeTimer_->start();
+    });
+    connect(screen, &QScreen::logicalDotsPerInchChanged, this, [this]() {
+        screenChangeTimer_->start();
+    });
+}
+
+void PetWindow::restoreScreenPosition()
+{
+    if (windowDragActive_ || windowScaleActive_)
+    {
+        screenChangeTimer_->start();
+        return;
+    }
+    QScreen* target = QGuiApplication::primaryScreen();
+    for (QScreen* screen : QGuiApplication::screens())
+        if (screen->name() == positionScreenName_)
+            target = screen;
+    if (!target)
+        return;
+    restoringScreenPosition_ = true;
+    const QRect area = target->availableGeometry();
+    const int maximumPercent = std::max(1, area.width() * 100 / BaseWindowWidth);
+    windowScalePercent_ = std::min(windowScalePercent_, maximumPercent);
+    setFixedSize(scaledWindowSize(windowScalePercent_));
+    updateScaledUiMetrics();
+    move(WindowPlacement::clampToVisibleArea(
+        WindowPlacement::positionFromRelative(relativePosition_, area), size(), area));
+    restoringScreenPosition_ = false;
+    savePreferences();
+}
+
+QScreen* PetWindow::placementScreen(const QPoint& position) const
+{
+    if (QScreen* screen = QGuiApplication::screenAt(position))
+        return screen;
+    QScreen* nearest = nullptr;
+    qint64 nearestDistance = std::numeric_limits<qint64>::max();
+    for (QScreen* screen : QGuiApplication::screens())
+    {
+        const QRect area = screen->availableGeometry();
+        const qint64 distanceX = qint64(position.x()) - std::clamp(position.x(), area.left(), area.right());
+        const qint64 distanceY = qint64(position.y()) - std::clamp(position.y(), area.top(), area.bottom());
+        const qint64 distance = distanceX * distanceX + distanceY * distanceY;
+        if (distance < nearestDistance)
+        {
+            nearestDistance = distance;
+            nearest = screen;
+        }
+    }
+    return nearest;
 }
 
 void PetWindow::moveEvent(QMoveEvent* event)
@@ -1136,23 +1584,14 @@ void PetWindow::clearNotices()
 
 QPoint PetWindow::clampedTopLeft(const QPoint& requested) const
 {
-    QRect virtualArea;
-    const auto screens = QGuiApplication::screens();
-    for (const QScreen* screen : screens)
-    {
-        virtualArea = virtualArea.united(screen->availableGeometry());
-    }
-
-    if (!virtualArea.isValid())
-    {
+    const QScreen* screen = placementScreen(requested);
+    if (!screen)
         return requested;
-    }
 
     return WindowPlacement::clampToVisibleArea(
         requested,
         size(),
-        virtualArea,
-        MinimumVisiblePixels);
+        screen->availableGeometry());
 }
 
 void PetWindow::keyPressEvent(QKeyEvent* event)

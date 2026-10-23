@@ -61,7 +61,11 @@ void Live2DScene::render(const int width, const int height)
 
     const qint64 elapsedNanoseconds = frameTimer_.nsecsElapsed();
     frameTimer_.restart();
-    const float deltaSeconds = static_cast<float>(elapsedNanoseconds) / 1'000'000'000.0F;
+    // A hidden/occluded GL widget may not paint for minutes. Feeding that
+    // interval into Cubism physics can destabilize the first resumed frame.
+    const float deltaSeconds = std::clamp(
+        static_cast<float>(elapsedNanoseconds) / 1'000'000'000.0F,
+        0.0F, 0.05F);
 
     auto* offscreenManager = Csm::Rendering::CubismOffscreenManager_OpenGLES2::GetInstance();
     offscreenManager->BeginFrameProcess();

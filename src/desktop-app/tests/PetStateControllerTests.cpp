@@ -25,6 +25,8 @@ private Q_SLOTS:
     void stateChangeIsPublishedOnce();
     void dragStartPreservesWindowPosition();
     void clampingKeepsPartOfPetVisible();
+    void smallPetCanMoveMostlyOffscreen();
+    void relativePositionSurvivesDisplayChanges();
     void completionNoticeSurvivesLaterStateChanges();
     void failureNoticeIsPublished();
     void approvalLogsWithoutIdsAreNotDropped();
@@ -35,6 +37,8 @@ private Q_SLOTS:
     void functionToolCallsAreRecognized();
     void guardianCompletionsAreIgnored();
     void longRunningSessionIsDiscovered();
+    void ancientSessionIsDiscovered();
+    void dormantSessionCanFinishBetweenHistoryScans();
     void startupSettingCanBeToggled();
     void petPreferencesRoundTrip();
 };
@@ -65,13 +69,51 @@ void PetStateControllerTests::clampingKeepsPartOfPetVisible()
 {
     const QRect virtualArea(0, 0, 1920, 1080);
     const QSize windowSize(520, 720);
-    constexpr int minimumVisible = 96;
 
     const QPoint clamped = WindowPlacement::clampToVisibleArea(
-        QPoint(5000, 5000), windowSize, virtualArea, minimumVisible);
+        QPoint(5000, 5000), windowSize, virtualArea);
 
-    QCOMPARE(clamped.x(), virtualArea.right() - minimumVisible + 1);
-    QCOMPARE(clamped.y(), virtualArea.bottom() - minimumVisible + 1);
+    QCOMPARE(clamped.x(), 1746);
+    QCOMPARE(clamped.y(), 997);
+}
+
+void PetStateControllerTests::smallPetCanMoveMostlyOffscreen()
+{
+    const QRect screen(-1920, 0, 1920, 1080);
+    const QSize smallPet(78, 108);
+    QCOMPARE(WindowPlacement::clampToVisibleArea(
+        QPoint(-200, 1048), smallPet, screen), QPoint(-200, 1048));
+    QCOMPARE(WindowPlacement::clampToVisibleArea(
+        QPoint(-3000, -3000), smallPet, screen), QPoint(-1972, -72));
+    QCOMPARE(WindowPlacement::clampToVisibleArea(
+        QPoint(100, 2000), smallPet, screen), QPoint(-26, 1067));
+    for (const int percent : {15, 30, 75, 100, 200})
+    {
+        const QSize size(520 * percent / 100, 720 * percent / 100);
+        const QPoint upper = WindowPlacement::clampToVisibleArea(
+            QPoint(-10000, -10000), size, screen);
+        const QPoint lower = WindowPlacement::clampToVisibleArea(
+            QPoint(10000, 10000), size, screen);
+        QCOMPARE(screen.left() - upper.x(), size.width() * 2 / 3);
+        QCOMPARE(screen.top() - upper.y(), size.height() * 2 / 3);
+        QCOMPARE(lower.x(), screen.right() + 1 - (size.width() + 2) / 3);
+        QCOMPARE(lower.y(), screen.bottom() + 1 - (size.height() * 23 + 199) / 200);
+    }
+}
+
+void PetStateControllerTests::relativePositionSurvivesDisplayChanges()
+{
+    const QPointF relative = WindowPlacement::relativePosition(QPoint(-960, 810), QRect(-1920, 0, 1920, 1080));
+    QCOMPARE(relative, QPointF(0.5, 0.75));
+    QCOMPARE(WindowPlacement::positionFromRelative(relative, QRect(0, 0, 1280, 720)), QPoint(640, 540));
+    QCOMPARE(WindowPlacement::positionFromRelative(relative, QRect(1920, 200, 2560, 1440)), QPoint(3200, 1280));
+    const QPoint requested(1800, 1000);
+    const QRect screen(0, 0, 1920, 1080);
+    const QPoint corrected = WindowPlacement::clampToVisibleArea(requested, QSize(520, 720), screen);
+    QCOMPARE(corrected, QPoint(1746, 997));
+    for (int percent = 100; percent >= 15; --percent)
+        QCOMPARE(WindowPlacement::clampToVisibleArea(corrected,
+            QSize(520 * percent / 100, 720 * percent / 100), screen), corrected);
 }
 
 void PetStateControllerTests::completionNoticeSurvivesLaterStateChanges()
@@ -637,6 +679,61 @@ void PetStateControllerTests::longRunningSessionIsDiscovered()
     QCOMPARE(events.at(0).at(3).toString(), QStringLiteral("long-turn"));
 }
 
+void PetStateControllerTests::ancientSessionIsDiscovered()
+{
+    QTemporaryDir temporary;
+    const QByteArray old = qgetenv("CODEX_HOME");
+    qputenv("CODEX_HOME", temporary.path().toUtf8());
+    const auto restore = qScopeGuard([old]() {
+        if (old.isNull()) qunsetenv("CODEX_HOME"); else qputenv("CODEX_HOME", old);
+    });
+    const QString directory = temporary.path() + QStringLiteral("/sessions/2020/01/01");
+    QVERIFY(QDir().mkpath(directory));
+    QFile file(directory + QStringLiteral("/rollout-old-ancient.jsonl"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"ancient-turn\"}}\n");
+    file.close();
+    CodexActivityWatcher watcher;
+    QSignalSpy events(&watcher, &CodexActivityWatcher::eventDetected);
+    watcher.start();
+    QTRY_VERIFY_WITH_TIMEOUT(events.count() == 1, 3000);
+    QCOMPARE(events.first().first().toString(), QStringLiteral("thinking"));
+    QVERIFY(file.open(QIODevice::Append));
+    file.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"ancient-turn\"}}\n");
+    file.close();
+    QTRY_VERIFY_WITH_TIMEOUT(events.count() == 2, 1500);
+    QCOMPARE(events.last().first().toString(), QStringLiteral("completed"));
+}
+
+void PetStateControllerTests::dormantSessionCanFinishBetweenHistoryScans()
+{
+    QTemporaryDir temporary;
+    const QByteArray old = qgetenv("CODEX_HOME");
+    qputenv("CODEX_HOME", temporary.path().toUtf8());
+    const auto restore = qScopeGuard([old]() {
+        if (old.isNull()) qunsetenv("CODEX_HOME"); else qputenv("CODEX_HOME", old);
+    });
+    const QString directory = temporary.path() + QStringLiteral("/sessions/2020/01/01");
+    QVERIFY(QDir().mkpath(directory));
+    QFile file(directory + QStringLiteral("/rollout-dormant-dormant.jsonl"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"old\"}}\n");
+    QVERIFY(file.setFileTime(QDateTime::currentDateTime().addDays(-90), QFileDevice::FileModificationTime));
+    file.close();
+    CodexActivityWatcher watcher;
+    QSignalSpy events(&watcher, &CodexActivityWatcher::eventDetected);
+    watcher.start();
+    QTest::qWait(1200);
+    QCOMPARE(events.count(), 0);
+    QVERIFY(file.open(QIODevice::Append));
+    file.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"new\"}}\n"
+               "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"new\"}}\n");
+    file.close();
+    QTRY_VERIFY_WITH_TIMEOUT(events.count() == 2, 20000);
+    QCOMPARE(events.last().first().toString(), QStringLiteral("completed"));
+    QCOMPARE(events.last().at(3).toString(), QStringLiteral("new"));
+}
+
 void PetStateControllerTests::startupSettingCanBeToggled()
 {
 #ifdef Q_OS_WIN
@@ -730,23 +827,29 @@ void PetStateControllerTests::petPreferencesRoundTrip()
     PetPreferencesData saved;
     saved.scalePercent = 15;
     saved.locked = true;
+    saved.usageEnabled = false;
     saved.noticePlacement = QStringLiteral("left");
     saved.hasPosition = true;
     saved.topLeft = QPoint(1380, 420);
     saved.screenName = QStringLiteral("secondary-display");
     saved.hasScreenOffset = true;
     saved.screenOffset = QPoint(100, 120);
+    saved.hasRelativePosition = true;
+    saved.relativePosition = QPointF(0.25, 0.9);
 
     QVERIFY(PetPreferences::save(saved));
     const PetPreferencesData loaded = PetPreferences::load();
     QCOMPARE(loaded.scalePercent, saved.scalePercent);
     QCOMPARE(loaded.locked, saved.locked);
+    QCOMPARE(loaded.usageEnabled, saved.usageEnabled);
     QCOMPARE(loaded.noticePlacement, saved.noticePlacement);
     QCOMPARE(loaded.hasPosition, saved.hasPosition);
     QCOMPARE(loaded.topLeft, saved.topLeft);
     QCOMPARE(loaded.screenName, saved.screenName);
     QCOMPARE(loaded.hasScreenOffset, saved.hasScreenOffset);
     QCOMPARE(loaded.screenOffset, saved.screenOffset);
+    QCOMPARE(loaded.hasRelativePosition, saved.hasRelativePosition);
+    QCOMPARE(loaded.relativePosition, saved.relativePosition);
 }
 
 QTEST_GUILESS_MAIN(PetStateControllerTests)

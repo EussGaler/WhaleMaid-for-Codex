@@ -3,6 +3,7 @@
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -159,6 +160,7 @@ QString CodexActivityWatcher::codexHome() const
 
 void CodexActivityWatcher::poll()
 {
+    pollHistory();
     if (--discoveryCountdown_ <= 0)
     {
         discoverFiles();
@@ -175,6 +177,56 @@ void CodexActivityWatcher::poll()
     for (const QString& path : logPaths)
     {
         readDesktopLog(path);
+    }
+}
+
+void CodexActivityWatcher::pollHistory()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (historyScan_.valid())
+    {
+        if (historyScan_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            return;
+        const auto files = historyScan_.get();
+        historyIntervalMs_ = files.size() > 5000 ? 60000 : 15000;
+        nextHistoryScan_ = now + historyIntervalMs_;
+        for (const QFileInfo& info : files)
+        {
+            const QString path = info.absoluteFilePath();
+            const qint64 previousSize = historySizes_.value(path, -1);
+            historySizes_.insert(path, info.size());
+            // Metadata only in the worker. Never replay dormant historical outcomes.
+            if (info.lastModified().toMSecsSinceEpoch() < now - 120000)
+                continue;
+            if (!sessionFiles_.contains(path))
+            {
+                SessionFileState state;
+                state.sessionId = sessionIdFromPath(path);
+                sessionFiles_.insert(path, state);
+                readSessionFile(path, true);
+                if (previousSize >= 0 && info.size() > previousSize)
+                {
+                    // A dormant old conversation may finish entirely between scans.
+                    // Replay only the bytes appended since our metadata baseline.
+                    auto& tracked = sessionFiles_[path];
+                    tracked.offset = previousSize;
+                    tracked.lastStatus.clear();
+                    tracked.lastStatusTurnId.clear();
+                    readSessionFile(path, false);
+                }
+            }
+        }
+    }
+    if (!historyScan_.valid() && now >= nextHistoryScan_)
+    {
+        const QString root = QDir(codexHome()).filePath(QStringLiteral("sessions"));
+        historyScan_ = std::async(std::launch::async, [root]() {
+            QFileInfoList files;
+            QDirIterator it(root, {QStringLiteral("rollout-*.jsonl")},
+                            QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) { it.next(); files.append(it.fileInfo()); }
+            return files;
+        });
     }
 }
 
@@ -273,6 +325,8 @@ void CodexActivityWatcher::discoverFiles()
 
 void CodexActivityWatcher::readSessionFile(const QString& path, const bool initializeOnly)
 {
+    if (!initializeOnly && QFileInfo(path).size() == sessionFiles_.value(path).offset)
+        return;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
     {

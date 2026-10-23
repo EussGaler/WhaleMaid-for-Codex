@@ -5,6 +5,8 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QFileInfo>
+#include <future>
 
 class QTimer;
 
@@ -43,6 +45,11 @@ private:
 
     void poll();
     void discoverFiles();
+    void pollHistory();
+    std::future<QFileInfoList> historyScan_;
+    qint64 nextHistoryScan_ = 0;
+    int historyIntervalMs_ = 15000;
+    QHash<QString, qint64> historySizes_;
     void readSessionFile(const QString& path, bool initializeOnly);
     void processSessionLine(SessionFileState& state, const QByteArray& line, bool emitEvents);
     void publish(

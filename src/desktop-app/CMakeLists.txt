@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(WhaleMaidPetV3 VERSION 1.3.3 LANGUAGES CXX)
+project(WhaleMaidPetV3 VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,8 @@ qt_add_executable(WhaleMaidPet
     src/StartupSettings.hpp
     src/PetWindow.cpp
     src/PetWindow.hpp
+    src/UsagePanel.cpp
+    src/UsagePanel.hpp
 )
 
 if(WIN32)
@@ -61,6 +63,14 @@ if(TARGET WhaleMaidHook)
     target_compile_definitions(WhaleMaidHook PRIVATE QT_NO_KEYWORDS)
 endif()
 target_compile_definitions(WhaleMaidPet PRIVATE QT_NO_KEYWORDS)
+if(WIN32)
+    target_link_libraries(WhaleMaidPet PRIVATE user32)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(X11 REQUIRED)
+    target_sources(WhaleMaidPet PRIVATE src/X11InputRegion.cpp src/X11InputRegion.hpp)
+    target_link_libraries(WhaleMaidPet PRIVATE X11::X11 X11::Xext)
+endif()
 
 if(WHALE_ENABLE_LIVE2D)
     if(NOT EXISTS "${WHALE_LIVE2D_SDK_ROOT}/Core/include/Live2DCubismCore.h")
@@ -241,6 +251,19 @@ endif()
 
 enable_testing()
 
+qt_add_executable(WhaleMaidUsageTests
+    tests/UsagePanelTests.cpp
+    src/UsagePanel.cpp src/UsagePanel.hpp
+    src/CharacterWidget.cpp src/CharacterWidget.hpp)
+find_package(OpenGL REQUIRED)
+target_link_libraries(WhaleMaidUsageTests PRIVATE Qt6::Widgets Qt6::Test Qt6::OpenGLWidgets OpenGL::GL)
+target_compile_definitions(WhaleMaidUsageTests PRIVATE QT_NO_KEYWORDS)
+target_include_directories(WhaleMaidUsageTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    target_compile_options(WhaleMaidUsageTests PRIVATE /utf-8)
+endif()
+add_test(NAME WhaleMaidUsageTests COMMAND WhaleMaidUsageTests -platform offscreen)
+
 qt_add_executable(WhaleMaidPetTests
     tests/PetStateControllerTests.cpp
     src/CodexActivityWatcher.cpp
@@ -260,3 +283,23 @@ target_link_libraries(WhaleMaidPetTests PRIVATE Qt6::Test)
 target_compile_definitions(WhaleMaidPetTests PRIVATE QT_NO_KEYWORDS)
 target_include_directories(WhaleMaidPetTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME WhaleMaidPetTests COMMAND WhaleMaidPetTests)
+
+option(WHALE_BUILD_GUI_TESTS "Build display-dependent window geometry tests" OFF)
+if(WHALE_BUILD_GUI_TESTS)
+    get_target_property(WHALE_GUI_SOURCES WhaleMaidPet SOURCES)
+    list(FILTER WHALE_GUI_SOURCES EXCLUDE REGEX "(^|/)main\\.cpp$")
+    get_target_property(WHALE_GUI_LIBRARIES WhaleMaidPet LINK_LIBRARIES)
+    get_target_property(WHALE_GUI_INCLUDES WhaleMaidPet INCLUDE_DIRECTORIES)
+    get_target_property(WHALE_GUI_DEFINITIONS WhaleMaidPet COMPILE_DEFINITIONS)
+    qt_add_executable(WhaleMaidGeometryTests tests/PetWindowGeometryTests.cpp ${WHALE_GUI_SOURCES})
+    target_link_libraries(WhaleMaidGeometryTests PRIVATE ${WHALE_GUI_LIBRARIES} Qt6::Test)
+    target_include_directories(WhaleMaidGeometryTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(WHALE_GUI_INCLUDES)
+        target_include_directories(WhaleMaidGeometryTests PRIVATE ${WHALE_GUI_INCLUDES})
+    endif()
+    target_compile_definitions(WhaleMaidGeometryTests PRIVATE ${WHALE_GUI_DEFINITIONS})
+    if(MSVC)
+        target_compile_options(WhaleMaidGeometryTests PRIVATE /utf-8)
+    endif()
+    add_test(NAME WhaleMaidGeometryTests COMMAND WhaleMaidGeometryTests)
+endif()

@@ -3,6 +3,7 @@
 #include <QSettings>
 
 #include <memory>
+#include <cmath>
 
 namespace
 {
@@ -55,6 +56,7 @@ PetPreferencesData PetPreferences::load()
     result.scalePercent = validatedScale(
         settings->value(QStringLiteral("ScalePercent"), DefaultScalePercent).toInt());
     result.locked = settings->value(QStringLiteral("Locked"), false).toBool();
+    result.usageEnabled = settings->value(QStringLiteral("UsageEnabled"), true).toBool();
     result.noticePlacement = validatedNoticePlacement(settings->value(
         QStringLiteral("NoticePlacement"), QStringLiteral("above")).toString());
     result.hasPosition = settings->value(QStringLiteral("HasPosition"), false).toBool();
@@ -63,6 +65,10 @@ PetPreferencesData PetPreferences::load()
     result.hasScreenOffset = settings->value(
         QStringLiteral("HasScreenOffset"), false).toBool();
     result.screenOffset = settings->value(QStringLiteral("ScreenOffset")).toPoint();
+    result.relativePosition = settings->value(QStringLiteral("RelativePosition")).toPointF();
+    result.hasRelativePosition = settings->value(QStringLiteral("HasRelativePosition"), false).toBool()
+        && std::isfinite(result.relativePosition.x())
+        && std::isfinite(result.relativePosition.y());
 
     settings->endGroup();
     return result;
@@ -72,10 +78,17 @@ bool PetPreferences::save(const PetPreferencesData& preferences)
 {
     auto settings = openSettings();
     settings->beginGroup(QStringLiteral("Window"));
-    settings->setValue(QStringLiteral("SchemaVersion"), 2);
+    settings->setValue(QStringLiteral("SchemaVersion"), 3);
+    settings->setValue(QStringLiteral("HasRelativePosition"),
+        preferences.hasPosition && preferences.hasRelativePosition);
+    if (preferences.hasPosition && preferences.hasRelativePosition)
+        settings->setValue(QStringLiteral("RelativePosition"), preferences.relativePosition);
+    else
+        settings->remove(QStringLiteral("RelativePosition"));
     settings->setValue(
         QStringLiteral("ScalePercent"), validatedScale(preferences.scalePercent));
     settings->setValue(QStringLiteral("Locked"), preferences.locked);
+    settings->setValue(QStringLiteral("UsageEnabled"), preferences.usageEnabled);
     settings->setValue(
         QStringLiteral("NoticePlacement"),
         validatedNoticePlacement(preferences.noticePlacement));
