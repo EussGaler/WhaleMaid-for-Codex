@@ -3,6 +3,7 @@ param(
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\WhaleMaid'),
     [string]$CodexHome = (Join-Path $env:USERPROFILE '.codex'),
     [string]$StartupFolder = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
+    [switch]$IntegrationOnly,
     [switch]$NoLaunch
 )
 
@@ -29,6 +30,8 @@ $manualExitFlag = Join-Path $env:LOCALAPPDATA 'WhaleMaid\manual-exit.flag'
 $settingsRegistryPath = 'HKCU:\Software\WhaleMaid'
 $runRegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runValueName = 'WhaleMaid'
+if ($env:WHALEMAID_TEST_SETTINGS_KEY) { $settingsRegistryPath = $env:WHALEMAID_TEST_SETTINGS_KEY }
+if ($env:WHALEMAID_TEST_RUN_KEY) { $runRegistryPath = $env:WHALEMAID_TEST_RUN_KEY }
 
 function Assert-Package {
     $required = @(
@@ -149,8 +152,9 @@ function Write-HooksConfig([object]$config) {
 }
 
 Write-Host '正在检查 WhaleMaid 安装包……'
-Assert-Package
+if (-not $IntegrationOnly) { Assert-Package }
 
+if (-not $IntegrationOnly) {
 # Ask a running copy to exit before replacing its files.
 $sourceHook = Join-Path $sourceApp 'WhaleMaidHook.exe'
 Invoke-WhaleMaidHook $sourceHook @('--status', 'shutdown', '--message', '正在更新 WhaleMaid')
@@ -162,6 +166,7 @@ if (Test-Path -LiteralPath $installedApp) {
     Remove-Item -LiteralPath $installedApp -Recurse -Force
 }
 Copy-Item -LiteralPath $sourceApp -Destination $installedApp -Recurse -Force
+}
 if (Test-Path -LiteralPath $manualExitFlag) {
     Remove-Item -LiteralPath $manualExitFlag -Force
 }
@@ -183,7 +188,7 @@ Write-Host '正在应用开机启动设置……'
 if (Test-Path -LiteralPath $shortcutPath) {
     Remove-Item -LiteralPath $shortcutPath -Force
 }
-New-Item -Path $settingsRegistryPath -Force | Out-Null
+if (-not (Test-Path $settingsRegistryPath)) { New-Item -Path $settingsRegistryPath -Force | Out-Null }
 $savedStartup = Get-ItemProperty -Path $settingsRegistryPath -Name 'StartWithWindows' -ErrorAction SilentlyContinue
 if ($null -eq $savedStartup) {
     $startupEnabled = 1
@@ -192,7 +197,7 @@ if ($null -eq $savedStartup) {
 else {
     $startupEnabled = [int]$savedStartup.StartWithWindows
 }
-New-Item -Path $runRegistryPath -Force | Out-Null
+if (-not (Test-Path $runRegistryPath)) { New-Item -Path $runRegistryPath -Force | Out-Null }
 if ($startupEnabled -ne 0) {
     $startupCommand = '"{0}" --manual-start' -f $installedPet
     New-ItemProperty -Path $runRegistryPath -Name $runValueName -PropertyType String -Value $startupCommand -Force | Out-Null

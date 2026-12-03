@@ -1,4 +1,7 @@
 #include "PetWindow.hpp"
+#include <QSystemTrayIcon>
+#include <QIcon>
+#include <QStyle>
 
 #include "CharacterWidget.hpp"
 #include "UsagePanel.hpp"
@@ -335,7 +338,8 @@ PetWindow::PetWindow(QWidget* parent)
     : QWidget(parent)
     , state_(this)
 {
-    setWindowTitle(QStringLiteral("鲸鱼娘桌宠 v3"));
+    setWindowTitle(QStringLiteral("WhaleMaid-for-Codex v1.5.0"));
+    QTimer::singleShot(0, this, &PetWindow::setupTray);
     setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool);
 #ifdef Q_OS_LINUX
     setWindowFlag(Qt::X11BypassWindowManagerHint);
@@ -805,6 +809,7 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
         QString(), Qt::FindDirectChildrenOnly).isEmpty());
     menu.addSeparator();
     QAction* about = menu.addAction(QStringLiteral("关于"));
+    QAction* hideAction = tray_ ? menu.addAction(QStringLiteral("隐藏到托盘")) : nullptr;
     QAction* quit = menu.addAction(QStringLiteral("退出"));
 
     QAction* selected = menu.exec(globalPosition);
@@ -838,7 +843,11 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
     }
     else if (selected == quit)
     {
-        close();
+        exitApplication();
+    }
+    else if (selected == hideAction)
+    {
+        hideToTray();
     }
 }
 
@@ -1015,7 +1024,7 @@ void PetWindow::showAboutDialog()
     information->setTextInteractionFlags(Qt::TextBrowserInteraction);
     information->setOpenExternalLinks(true);
     information->setText(QStringLiteral(
-        "<p><b>WhaleMaid-for-Codex v1.4.0</b></p>"
+        "<p><b>WhaleMaid-for-Codex v1.5.0</b></p>"
         "<p>作者：EussGaler</p>"
         "<p>个人主页：<a href=\"https://eussgaler.github.io/eussgaler-notes/\">"
         "eussgaler.github.io/eussgaler-notes/</a></p>"
@@ -1150,6 +1159,7 @@ void PetWindow::handleCodexEvent(
 {
     if (status == QStringLiteral("activate"))
     {
+        restoreFromTray();
         show();
         setWindowState(windowState() & ~Qt::WindowMinimized);
         raise();
@@ -1268,6 +1278,12 @@ void PetWindow::applyLatestSessionState()
 
 void PetWindow::closeEvent(QCloseEvent* event)
 {
+    if (tray_ && !exiting_)
+    {
+        event->ignore();
+        hideToTray();
+        return;
+    }
     usagePanel_->hide();
     savePreferences();
     noticeHost_->hide();
@@ -1284,6 +1300,61 @@ void PetWindow::closeEvent(QCloseEvent* event)
     }
     event->accept();
     QApplication::quit();
+}
+
+void PetWindow::setupTray()
+{
+    const auto args = QCoreApplication::arguments();
+    if (tray_ || args.contains(QStringLiteral("--live2d-only"))
+        || args.contains(QStringLiteral("--composite-smoke"))
+        || !QSystemTrayIcon::isSystemTrayAvailable()) return;
+    tray_ = new QSystemTrayIcon(this);
+    tray_->setIcon(QIcon(QStringLiteral(":/icons/tray.png")));
+    tray_->setToolTip(QStringLiteral("WhaleMaid-for-Codex v1.5.0"));
+    auto* menu = new QMenu(this);
+    connect(menu->addAction(QStringLiteral("显示桌宠")), &QAction::triggered, this, &PetWindow::restoreFromTray);
+    connect(menu->addAction(QStringLiteral("隐藏到托盘")), &QAction::triggered, this, &PetWindow::hideToTray);
+    menu->addSeparator();
+    connect(menu->addAction(QStringLiteral("关于")), &QAction::triggered, this, &PetWindow::showAboutDialog);
+    connect(menu->addAction(QStringLiteral("退出")), &QAction::triggered, this, &PetWindow::exitApplication);
+    tray_->setContextMenu(menu);
+    connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::DoubleClick) restoreFromTray();
+    });
+    tray_->show();
+}
+
+void PetWindow::hideToTray()
+{
+    savePreferences();
+    hiddenToTray_ = true;
+    usagePanel_->hide();
+    clearNotices();
+    character_->setRenderingPaused(true);
+    hide();
+}
+
+void PetWindow::restoreFromTray()
+{
+    hiddenToTray_ = false;
+    character_->setRenderingPaused(false);
+    showNormal();
+    raise();
+    clearNotices();
+    const auto snapshot = sessionStates_.value(latestSessionId_);
+    if (snapshot.status == QStringLiteral("thinking"))
+        addNotice(QStringLiteral("thinking"), QStringLiteral("思考中"), false);
+    else if (snapshot.status == QStringLiteral("working"))
+        addNotice(QStringLiteral("working"), QStringLiteral("工作中"), false);
+    else if (snapshot.status == QStringLiteral("approval"))
+        addNotice(QStringLiteral("approval"), QStringLiteral("请求批准"), true);
+}
+
+void PetWindow::exitApplication()
+{
+    exiting_ = true;
+    if (tray_) tray_->hide();
+    close();
 }
 
 void PetWindow::restorePreferences()
@@ -1467,6 +1538,7 @@ void PetWindow::moveEvent(QMoveEvent* event)
 void PetWindow::addNotice(
     const QString& kind, const QString& title, const bool persistent)
 {
+    if (hiddenToTray_) return;
     fadeTransientNotices(0);
 
     auto* card = new ThoughtBubbleCard(
@@ -1576,6 +1648,7 @@ void PetWindow::clearNotices()
     for (QFrame* card : cards)
     {
         noticeLayout_->removeWidget(card);
+        card->hide();
         card->deleteLater();
     }
     noticeHost_->hide();

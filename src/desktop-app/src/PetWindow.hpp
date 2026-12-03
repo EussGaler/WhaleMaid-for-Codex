@@ -18,6 +18,7 @@ class QLabel;
 class QMoveEvent;
 class QScreen;
 class QTimer;
+class QSystemTrayIcon;
 class QVBoxLayout;
 
 class PetWindow final : public QWidget
@@ -37,6 +38,8 @@ public:
     void saveMenuForTesting(const QString& path);
     void saveUiForTesting(const QString& prefix);
     bool saveCompositeForTesting(const QString& path);
+    void restoreFromTray();
+    void exitApplication();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -46,6 +49,11 @@ protected:
 private:
     friend class PetWindowGeometryTests;
     void buildUi();
+    void setupTray();
+    void hideToTray();
+    QSystemTrayIcon* tray_ = nullptr;
+    bool hiddenToTray_ = false;
+    bool exiting_ = false;
     void connectInteractions();
     void loadAssets();
     void restorePreferences();

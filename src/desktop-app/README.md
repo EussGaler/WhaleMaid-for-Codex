@@ -17,6 +17,6 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-The runtime model/art directories are intentionally not part of the public source tree until their redistribution rights are confirmed. Place approved assets in `assets/` and `Resources/WhaleMaid/` for a Live2D release build. See the repository's `NOTICE.md`.
+The runtime model/art directories are intentionally not part of the public source tree until their redistribution rights are confirmed. Place approved assets in `assets/` and `Resources/WhaleMaid/` for a Live2D release build.
 
-The original application source is provided under the repository's PolyForm Noncommercial License 1.0.0. Commercial use requires separate written permission. Character and art assets use the separate terms in `ASSETS-LICENSE.md`; third-party components retain their own licenses.
+The original application source is provided under the repository's PolyForm Noncommercial License 1.0.0. Commercial use requires separate written permission. Character and art asset terms are described in the repository README; third-party components retain their own licenses.

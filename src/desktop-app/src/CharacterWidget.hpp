@@ -23,6 +23,7 @@ public:
 
     void setCharacterPixmap(const QPixmap& pixmap);
     void setDragLocked(bool locked);
+    void setRenderingPaused(bool paused);
     void refreshSilhouette();
     bool acceptsPointer(const QPoint& local) const;
     bool pointerHeld() const { return primaryDown_; }
@@ -52,6 +53,8 @@ protected:
 
 private:
     void cleanupGL();
+    bool graphicsFailed_ = false;
+    bool renderingPaused_ = false;
     QPixmap pixmap_;
 #if defined(WHALE_HAS_LIVE2D)
     std::unique_ptr<Live2DScene> live2D_;

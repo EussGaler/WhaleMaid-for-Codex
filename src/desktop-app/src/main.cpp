@@ -3,6 +3,7 @@
 #include "PlatformPaths.hpp"
 
 #include <QApplication>
+#include <QIcon>
 #include <QDir>
 #include <QFile>
 #include <QLockFile>
@@ -30,6 +31,8 @@ int main(int argc, char* argv[])
     QSurfaceFormat::setDefaultFormat(format);
 
     QApplication app(argc, argv);
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/app.png")));
+    app.setQuitOnLastWindowClosed(false);
     QApplication::setApplicationName(QStringLiteral("Whale Maid Pet"));
     QApplication::setOrganizationName(QStringLiteral("Codex Desktop Pet"));
     QDir::setCurrent(QCoreApplication::applicationDirPath());

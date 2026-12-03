@@ -1,11 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(WhaleMaidPetV3 VERSION 1.4.0 LANGUAGES CXX)
+project(WhaleMaidPetV3 VERSION 1.5.0 LANGUAGES CXX)
 
+# Older CMake can decode Chinese MSVC /showIncludes output using the wrong code page.
+# Repair that detected prefix so Ninja records header dependencies correctly.
+if(MSVC AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "娉")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件: ")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets OpenGLWidgets OpenGL Network Test)
 qt_standard_project_setup()
@@ -18,6 +24,7 @@ set(WHALE_LIVE2D_SDK_ROOT
 option(WHALE_ENABLE_LIVE2D "Build the Cubism Native OpenGL renderer" ON)
 
 qt_add_executable(WhaleMaidPet
+    icons/icons.qrc
     src/main.cpp
     src/PetStateController.cpp
     src/PetStateController.hpp
@@ -42,6 +49,18 @@ qt_add_executable(WhaleMaidPet
 )
 
 if(WIN32)
+    set_source_files_properties(icons/app.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icons/app.ico")
+    target_sources(WhaleMaidPet PRIVATE icons/app.rc)
+    target_include_directories(WhaleMaidPet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/icons")
+    add_executable(WhaleMaidUninstall WIN32 src/uninstall_main.cpp)
+    target_sources(WhaleMaidUninstall PRIVATE icons/app.rc)
+    target_include_directories(WhaleMaidUninstall PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/icons")
+    target_link_libraries(WhaleMaidUninstall PRIVATE shell32 user32)
+    set_target_properties(WhaleMaidUninstall PROPERTIES OUTPUT_NAME uninstall)
+    if(MSVC)
+        target_compile_options(WhaleMaidUninstall PRIVATE /utf-8)
+    endif()
     qt_add_executable(WhaleMaidHook
         src/hook_main.cpp
         src/CodexStatusBridge.cpp

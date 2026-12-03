@@ -2,6 +2,7 @@
 param(
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\WhaleMaid'),
     [string]$CodexHome = (Join-Path $env:USERPROFILE '.codex'),
+    [switch]$IntegrationOnly,
     [string]$StartupFolder = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup')
 )
 
@@ -24,6 +25,8 @@ $manualExitFlag = Join-Path $env:LOCALAPPDATA 'WhaleMaid\manual-exit.flag'
 $settingsRegistryPath = 'HKCU:\Software\WhaleMaid'
 $runRegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runValueName = 'WhaleMaid'
+if ($env:WHALEMAID_TEST_SETTINGS_KEY) { $settingsRegistryPath = $env:WHALEMAID_TEST_SETTINGS_KEY }
+if ($env:WHALEMAID_TEST_RUN_KEY) { $runRegistryPath = $env:WHALEMAID_TEST_RUN_KEY }
 
 function Invoke-WhaleMaidHook([string]$path, [string[]]$arguments) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
@@ -102,10 +105,10 @@ if (Test-Path -LiteralPath $manualExitFlag) {
 }
 
 $resolvedTarget = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
-if ((Split-Path -Leaf $resolvedTarget) -ne 'WhaleMaid' -or $resolvedTarget.Length -lt 12) {
+if (-not $IntegrationOnly -and ((Split-Path -Leaf $resolvedTarget) -ne 'WhaleMaid' -or $resolvedTarget.Length -lt 12)) {
     throw "为保护文件，拒绝删除异常安装路径：$resolvedTarget"
 }
-if (Test-Path -LiteralPath $resolvedTarget) {
+if (-not $IntegrationOnly -and (Test-Path -LiteralPath $resolvedTarget)) {
     Remove-Item -LiteralPath $resolvedTarget -Recurse -Force
 }
 

@@ -9,7 +9,8 @@
 
 namespace
 {
-const QString ServerName = QStringLiteral("WhaleMaidPet.CodexStatus.v2");
+const QString ServerName = qEnvironmentVariable(
+    "WHALEMAID_TEST_IPC_NAME", QStringLiteral("WhaleMaidPet.CodexStatus.v2"));
 }
 
 CodexStatusBridge::CodexStatusBridge(QObject* parent)

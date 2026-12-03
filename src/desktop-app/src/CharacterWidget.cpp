@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QOpenGLContext>
+#include <QDebug>
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +68,11 @@ CharacterWidget::~CharacterWidget()
 
 void CharacterWidget::cleanupGL()
 {
+    silhouetteTimer_.stop();
+    animationTimer_.stop();
+    if (context())
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed,
+                   this, &CharacterWidget::cleanupGL);
 #if defined(WHALE_HAS_LIVE2D)
     if (context())
     {
@@ -91,8 +97,30 @@ void CharacterWidget::setDragLocked(const bool locked)
     setCursor(dragLocked_ ? Qt::ArrowCursor : Qt::OpenHandCursor);
 }
 
+void CharacterWidget::setRenderingPaused(const bool paused)
+{
+    renderingPaused_ = paused;
+    if (paused)
+    {
+        animationTimer_.stop();
+        silhouetteTimer_.stop();
+    }
+    else if (!graphicsFailed_)
+    {
+        animationTimer_.start();
+        silhouetteTimer_.start();
+        update();
+    }
+}
+
 void CharacterWidget::initializeGL()
 {
+    graphicsFailed_ = false;
+    if (!renderingPaused_)
+    {
+        animationTimer_.start();
+        silhouetteTimer_.start();
+    }
 #if defined(WHALE_HAS_LIVE2D)
     // Release resources while their owning context is still current, then
     // initializeGL will recreate them when Qt supplies a replacement context.
@@ -102,8 +130,15 @@ void CharacterWidget::initializeGL()
     if (glewInit() == GLEW_OK)
     {
         // GLEW may leave GL_INVALID_ENUM behind on a compatibility context.
-        while (glGetError() != GL_NO_ERROR)
+        // A lost context can keep reporting errors; never spin indefinitely.
+        const GLenum initializationError = glGetError();
+        if (initializationError != GL_NO_ERROR && initializationError != GL_INVALID_ENUM)
         {
+            graphicsFailed_ = true;
+            animationTimer_.stop();
+            silhouetteTimer_.stop();
+            qCritical() << "OpenGL initialization failed:" << Qt::hex << initializationError;
+            return;
         }
 
         live2D_ = std::make_unique<Live2DScene>();
@@ -123,6 +158,8 @@ void CharacterWidget::initializeGL()
 
 void CharacterWidget::paintGL()
 {
+    if (graphicsFailed_)
+        return;
 #if defined(WHALE_HAS_LIVE2D)
     if (live2D_)
     {
@@ -145,6 +182,16 @@ void CharacterWidget::paintGL()
         live2D_->render(
             physicalPixels(width(), ratio),
             physicalPixels(height(), ratio));
+        const GLenum renderError = glGetError();
+        if (renderError == GL_OUT_OF_MEMORY || renderError == GL_CONTEXT_LOST)
+        {
+            // Do not keep allocating/readback/rendering after the driver reports
+            // resource exhaustion. A newly created context resets this state.
+            graphicsFailed_ = true;
+            animationTimer_.stop();
+            silhouetteTimer_.stop();
+            qCritical() << "OpenGL rendering suspended:" << Qt::hex << renderError;
+        }
         return;
     }
 #endif
@@ -172,7 +219,7 @@ void CharacterWidget::paintGL()
 void CharacterWidget::resizeGL(const int width, const int height)
 {
 #if defined(WHALE_HAS_LIVE2D)
-    if (live2D_)
+    if (live2D_ && !graphicsFailed_)
     {
         const qreal ratio = devicePixelRatioF();
         live2D_->resize(
@@ -265,11 +312,14 @@ QRegion CharacterWidget::insetSilhouette(const QImage& source)
 
 void CharacterWidget::refreshSilhouette()
 {
-    if (!isVisible() || !isValid() || primaryDown_) return;
+    if (!isVisible() || !isValid() || primaryDown_ || graphicsFailed_) return;
     const QImage frame = grabFramebuffer();
     if (frame.isNull()) return;
-    silhouette_ = frame.scaled(size(), Qt::IgnoreAspectRatio, Qt::FastTransformation)
+    const QImage candidate = frame.scaled(size(), Qt::IgnoreAspectRatio, Qt::FastTransformation)
                       .convertToFormat(QImage::Format_ARGB32);
+    // Preserve the last usable hit region if a CPU-side allocation fails.
+    if (candidate.isNull()) return;
+    silhouette_ = candidate;
     inputRegion_ = insetSilhouette(silhouette_);
     visibleBounds_ = inputRegion_.boundingRect();
 }

@@ -6,6 +6,8 @@
 #include <QApplication>
 #include <QScreen>
 #include <QSurfaceFormat>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QMenu>
@@ -14,6 +16,7 @@
 #include <QToolButton>
 #include <QFrame>
 #include <QLibrary>
+#include <QSystemTrayIcon>
 #ifdef Q_OS_LINUX
 #include <QtGui/qguiapplication_platform.h>
 #include <X11/Xlib.h>
@@ -27,6 +30,58 @@ class PetWindowGeometryTests final : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void trayHideAndRestore()
+    {
+        PetWindow window;
+        window.show();
+        QTest::qWait(200);
+        const QPoint position = window.pos();
+        window.tray_ = new QSystemTrayIcon(&window);
+        window.close();
+        QVERIFY(!window.isVisible());
+        window.handleCodexEvent(QStringLiteral("approval"), {}, QStringLiteral("tray-test"));
+        QVERIFY(!window.noticeHost_->isVisible());
+        QVERIFY(window.noticeHost_->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly).isEmpty());
+        window.restoreFromTray();
+        QVERIFY(window.isVisible());
+        QCOMPARE(window.pos(), position);
+        QCOMPARE(window.noticeHost_->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly).size(), 1);
+        window.hideToTray();
+        window.handleCodexEvent(QStringLiteral("completed"), {}, QStringLiteral("tray-test"));
+        window.restoreFromTray();
+        QTRY_VERIFY(window.noticeHost_->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly).isEmpty());
+    }
+    void renderLifecycleStability()
+    {
+        QWidget firstHost;
+        QWidget secondHost;
+        firstHost.resize(420, 600);
+        secondHost.resize(420, 600);
+        CharacterWidget character(&firstHost);
+        firstHost.show();
+        secondHost.show();
+        for (int iteration = 0; iteration < 30; ++iteration)
+        {
+            QWidget* host = iteration % 2 ? &firstHost : &secondHost;
+            character.setParent(host);
+            character.resize(240 + (iteration % 4) * 50, 360 + (iteration % 4) * 75);
+            character.show();
+            host->showNormal();
+            host->raise();
+            QTest::qWait(150);
+            QTRY_VERIFY_WITH_TIMEOUT(character.isValid(), 3000);
+            character.refreshSilhouette();
+            QVERIFY(!character.inputRegion().isEmpty());
+            const QImage frame = character.grabFramebuffer();
+            QVERIFY(!frame.isNull());
+            QVERIFY(!CharacterWidget::insetSilhouette(frame).isEmpty());
+            character.makeCurrent();
+            QCOMPARE(character.context()->functions()->glGetError(), GLenum(GL_NO_ERROR));
+            character.doneCurrent();
+            character.hide();
+            QTest::qWait(20);
+        }
+    }
 #ifdef Q_OS_LINUX
     void nativeInputAndNotices()
     {

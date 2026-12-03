@@ -181,9 +181,20 @@ bool PetCubismModel::loadTextures()
             return false;
         }
         image = image.convertToFormat(QImage::Format_RGBA8888);
+        if (image.isNull())
+        {
+            qWarning() << "Live2D texture conversion failed:" << relativePath;
+            return false;
+        }
 
         GLuint texture = 0;
         glGenTextures(1, &texture);
+        if (!texture)
+        {
+            qWarning() << "Live2D texture allocation failed:" << relativePath;
+            return false;
+        }
+        textureIds_.push_back(texture);
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexImage2D(
             GL_TEXTURE_2D,
@@ -202,7 +213,13 @@ bool PetCubismModel::loadTextures()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_2D, 0);
 
-        textureIds_.push_back(texture);
+        const GLenum textureError = glGetError();
+        if (textureError != GL_NO_ERROR)
+        {
+            qWarning() << "Live2D texture upload failed:" << relativePath
+                       << Qt::hex << textureError;
+            return false;
+        }
         renderer->BindTexture(index, texture);
     }
     renderer->IsPremultipliedAlpha(false);
